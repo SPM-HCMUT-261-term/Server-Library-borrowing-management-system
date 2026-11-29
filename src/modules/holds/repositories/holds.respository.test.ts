@@ -30,10 +30,15 @@ const holdsRepository: HoldsRepository = new HoldsRepositoryImpl(pool);
 // Loans : BR-1000 (217, Maya, Returned) · BR-1001 (216, Amira, Active, due today - 3)
 //         BR-1002 (632, Maya, Active, due today + 10)
 // Holds : HLD-0900 (421, Fresh, Cancelled)  · HLD-0901 (632, Maya, Fulfilled)
-//         HLD-1001 (423, Maya, Ready, requested 1 Nov) · HLD-1002 (218, Fresh, Ready, requested 3 Nov)
+//         HLD-1001 (423, Maya, Ready, requested 1 Nov, collect by 2099) · HLD-1002 (218, Fresh, Ready, requested 3 Nov, collect by 2099)
 //
 // Due dates are relative to the database CURRENT_DATE so "overdue" never goes stale.
 // Generated hold codes are only checked by shape ("HLD-<digits>"): a sequence is not reset by TRUNCATE.
+//
+// Automatic hold expiry (FR-BORROW-02): createHold first expires every Ready hold past collect_by,
+// and hasActiveLoanOrHoldForBook ignores such holds. The two Ready holds above therefore collect by
+// 2099, so no test expires them by accident. The expiry tests at the end make one overdue on purpose
+// with makeOverdue().
 // ---------------------------------------------------------------------------
 
 const ACCOUNT = {
@@ -56,6 +61,12 @@ const COPY = {
 } as const;
 
 const HOLD_CODE_PATTERN = /^HLD-\d+$/;
+
+/** collect_by of the seeded Ready holds: far in the future, so the expiry inside createHold never touches them. */
+const READY_COLLECT_BY = {
+    hld1001: "2099-11-02T08:30:00Z",
+    hld1002: "2099-11-04T08:30:00Z",
+} as const;
 
 async function insertId(client: PoolClient, sql: string, values: unknown[]): Promise<number> {
     const result = await client.query<{ id: number }>(sql, values);
@@ -219,9 +230,9 @@ async function seedHoldsData() {
             hld0901: await insertHold(client, "HLD-0901", userIds.maya, bookIds.briefHistory, copyIds.briefBorrowed,
                 "Fulfilled", "2026-10-25T09:00:00Z", "2026-10-26T08:30:00Z"),
             hld1001: await insertHold(client, "HLD-1001", userIds.maya, bookIds.midnight, copyIds.midnightReserved,
-                "Ready", "2026-11-01T09:00:00Z", "2026-11-02T08:30:00Z"),
+                "Ready", "2026-11-01T09:00:00Z", READY_COLLECT_BY.hld1001),
             hld1002: await insertHold(client, "HLD-1002", userIds.fresh, bookIds.wonder, copyIds.wonderReserved,
-                "Ready", "2026-11-03T09:00:00Z", "2026-11-04T08:30:00Z"),
+                "Ready", "2026-11-03T09:00:00Z", READY_COLLECT_BY.hld1002),
         };
 
         await client.query(
@@ -298,7 +309,14 @@ function expectCancelled(result: CancelHoldResultEntity | "not_found" | "not_can
 
 const holdCodesOf = (holds: { holdCode: string }[]): string[] => holds.map((hold) => hold.holdCode);
 
-const COLLECT_BY = "2026-12-01T08:30:00.000Z"; // 15:30 in Asia/Ho_Chi_Minh, computed by the service in real code
+/** Moves a hold's collect_by one hour into the past, so the expiry treats it as overdue. */
+async function makeOverdue(holdCode: string): Promise<void> {
+    await pool.query("UPDATE holds SET collect_by = NOW() - INTERVAL '1 hour' WHERE hold_code = $1", [holdCode]);
+}
+
+// collect_by given to every hold created in the tests: 15:30 in Asia/Ho_Chi_Minh (computed by the
+// service in real code). Far in the future, so a later createHold in the same test never expires it.
+const COLLECT_BY = "2099-12-01T08:30:00.000Z";
 
 let fixture: Fixture;
 
@@ -512,7 +530,7 @@ describe("Holds repository", () => {
                 },
             });
             expect(await sameInstant(result?.requestedAt ?? "", "2026-11-01T09:00:00Z")).toBe(true);
-            expect(await sameInstant(result?.collectBy ?? "", "2026-11-02T08:30:00Z")).toBe(true);
+            expect(await sameInstant(result?.collectBy ?? "", READY_COLLECT_BY.hld1001)).toBe(true);
             // console.log("findHoldById(HLD-1001):", result);
         });
 
@@ -906,6 +924,85 @@ describe("Holds repository", () => {
         it("returns not_found for an unknown hold code or id", async () => {
             expect(await holdsRepository.cancelHold({ id: "HLD-9999" })).toBe("not_found");
             expect(await holdsRepository.cancelHold({ id: "999999" })).toBe("not_found");
+        });
+    });
+
+    // =======================================================================
+    // Automatic hold expiry (FR-BORROW-02)
+    // A Ready hold past collect_by is expired by the server's timer, and also by createHold itself
+    // right after BEGIN. expireOverdueHolds() on its own is tested in src/shared/database/hold-expiry.test.ts.
+    // =======================================================================
+    describe("automatic hold expiry", () => {
+        it("hasActiveLoanOrHoldForBook ignores a Ready hold that is past collect_by", async () => {
+            await makeOverdue("HLD-1001");
+
+            const result = await holdsRepository.hasActiveLoanOrHoldForBook({
+                studentId: String(fixture.userIds.maya),
+                bookId: String(fixture.bookIds.midnight),
+            });
+
+            expect(result).toBe(false);
+            // the read does not expire anything: only createHold, issueLoans and the timer do
+            expect(await holdStatusOf("HLD-1001")).toBe("Ready");
+        });
+
+        it("createHold expires an overdue hold first, so its copy can be assigned", async () => {
+            // Wonder: WB-00217 Available, WB-00218 Reserved by HLD-1002, which is now overdue.
+            await makeOverdue("HLD-1002");
+
+            const first = expectCreatedHold(
+                await holdsRepository.createHold({
+                    studentId: String(fixture.userIds.fines),
+                    bookId: String(fixture.bookIds.wonder),
+                    collectBy: COLLECT_BY,
+                }),
+            );
+            const second = expectCreatedHold(
+                await holdsRepository.createHold({
+                    studentId: String(fixture.userIds.amira),
+                    bookId: String(fixture.bookIds.wonder),
+                    collectBy: COLLECT_BY,
+                }),
+            );
+
+            // copies are picked by id: WB-00217 first, then the released WB-00218
+            expect(first.copy?.copyCode).toBe(COPY.wonderAvailable);
+            expect(second.copy?.copyCode).toBe(COPY.wonderReserved);
+            expect(await holdStatusOf("HLD-1002")).toBe("Expired");
+            expect(await copyStateOf(COPY.wonderReserved)).toBe("Reserved"); // reserved again, by the new hold
+        });
+
+        it("createHold expires only the holds that are past collect_by", async () => {
+            await makeOverdue("HLD-1002");
+
+            expectCreatedHold(
+                await holdsRepository.createHold({
+                    studentId: String(fixture.userIds.fresh),
+                    bookId: String(fixture.bookIds.midnight),
+                    collectBy: COLLECT_BY,
+                }),
+            );
+
+            expect(await holdStatusOf("HLD-1002")).toBe("Expired");
+            expect(await copyStateOf(COPY.wonderReserved)).toBe("Available");
+            // HLD-1001 collects by 2099: untouched
+            expect(await holdStatusOf("HLD-1001")).toBe("Ready");
+            expect(await copyStateOf(COPY.midnightReserved)).toBe("Reserved");
+        });
+
+        it("createHold keeps the expiry even when it then finds no Available copy", async () => {
+            await makeOverdue("HLD-1001");
+
+            const result = await holdsRepository.createHold({
+                studentId: String(fixture.userIds.fresh),
+                bookId: String(fixture.bookIds.briefHistory), // only a Borrowed copy
+                collectBy: COLLECT_BY,
+            });
+
+            expect(result).toBe("no_available_copies");
+            // "no_available_copies" commits the transaction, so the expiry is saved
+            expect(await holdStatusOf("HLD-1001")).toBe("Expired");
+            expect(await copyStateOf(COPY.midnightReserved)).toBe("Available");
         });
     });
 });

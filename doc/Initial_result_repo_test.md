@@ -284,8 +284,10 @@ No rows.
 | :-: | :--- | :--- | :--- | :--- | :--- | :--- | :--- |
 | 1 | HLD-0900 | 4 (STU004) | 1 (Midnight Library) | 1 (WB-00421) | Cancelled | 2026-10-20 09:00+00 | 2026-10-21 08:30+00 |
 | 2 | HLD-0901 | 1 (STU001) | 3 (Brief History) | 7 (WB-00632) | Fulfilled | 2026-10-25 09:00+00 | 2026-10-26 08:30+00 |
-| 3 | HLD-1001 | 1 (STU001) | 1 (Midnight Library) | 3 (WB-00423) | Ready | 2026-11-01 09:00+00 | 2026-11-02 08:30+00 |
-| 4 | HLD-1002 | 4 (STU004) | 2 (Wonder) | 6 (WB-00218) | Ready | 2026-11-03 09:00+00 | 2026-11-04 08:30+00 |
+| 3 | HLD-1001 | 1 (STU001) | 1 (Midnight Library) | 3 (WB-00423) | Ready | 2026-11-01 09:00+00 | 2099-11-02 08:30+00 |
+| 4 | HLD-1002 | 4 (STU004) | 2 (Wonder) | 6 (WB-00218) | Ready | 2026-11-03 09:00+00 | 2099-11-04 08:30+00 |
+
+The Ready holds collect by 2099 on purpose: `createHold` expires every Ready hold past `collect_by` (automatic hold expiry), so a date in the past would expire them in the middle of the tests. The expiry tests make one overdue themselves.
 
 ### loans
 
@@ -372,9 +374,11 @@ No rows.
 | :-: | :--- | :--- | :--- | :--- | :--- | :--- | :--- |
 | 1 | HLD-0900 | 1 (STU001) | 5 (Dictionary) | 10 (WB-00800) | Cancelled | 2026-10-21 09:00+00 | 2026-10-22 08:30+00 |
 | 2 | HLD-0901 | 1 (STU001) | 3 (Brief History) | 8 (WB-00632) | Fulfilled | 2026-10-25 09:00+00 | 2026-10-26 08:30+00 |
-| 3 | HLD-1001 | 1 (STU001) | 1 (Midnight Library) | 3 (WB-00423) | Ready | 2026-11-01 09:00+00 | 2026-11-02 08:30+00 |
-| 4 | HLD-1002 | 5 (STU005) | 2 (Wonder) | 7 (WB-00218) | Ready | 2026-11-03 09:00+00 | 2026-11-04 08:30+00 |
-| 5 | HLD-1003 | 1 (STU001) | 5 (Dictionary) | 11 (WB-00801) | Ready | 2026-11-05 09:00+00 | 2026-11-06 08:30+00 |
+| 3 | HLD-1001 | 1 (STU001) | 1 (Midnight Library) | 3 (WB-00423) | Ready | 2026-11-01 09:00+00 | 2099-11-02 08:30+00 |
+| 4 | HLD-1002 | 5 (STU005) | 2 (Wonder) | 7 (WB-00218) | Ready | 2026-11-03 09:00+00 | 2099-11-04 08:30+00 |
+| 5 | HLD-1003 | 1 (STU001) | 5 (Dictionary) | 11 (WB-00801) | Ready | 2026-11-05 09:00+00 | 2099-11-06 08:30+00 |
+
+The Ready holds collect by 2099 on purpose: `issueLoans` expires every Ready hold past `collect_by` (automatic hold expiry), so a date in the past would expire them in the middle of the tests. The expiry tests make one overdue themselves.
 
 ### loans
 
