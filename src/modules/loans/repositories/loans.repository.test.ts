@@ -53,9 +53,13 @@ const loanHoldsRepository: LoanHoldsRepository = new LoanHoldsRepositoryImpl(poo
 //
 // Holds : HLD-0900 (800, Maya, Cancelled) · HLD-0901 (632, Maya, Fulfilled)
 //         HLD-1001 (423, Maya, Ready, requested 1 Nov) · HLD-1002 (218, Fresh, Ready, requested 3 Nov)
-//         HLD-1003 (801, Maya, Ready, requested 5 Nov)
+//         HLD-1003 (801, Maya, Ready, requested 5 Nov) — the three Ready holds collect by 2099
 //
 // Generated borrow codes are only checked by shape ("BR-<digits>"): a sequence is not reset by TRUNCATE.
+//
+// Automatic hold expiry (FR-BORROW-02): issueLoans first expires every Ready hold past collect_by.
+// The Ready holds above therefore collect by 2099, so no test expires them by accident. The expiry
+// tests at the end of issueLoans make one overdue on purpose with makeOverdue().
 // ---------------------------------------------------------------------------
 
 const ACCOUNT = {
@@ -90,6 +94,18 @@ const LOCATION = {
 } as const;
 
 const BORROW_CODE_PATTERN = /^BR-\d+$/;
+
+/** collect_by of the seeded Ready holds: far in the future, so the expiry inside issueLoans never touches them. */
+const READY_COLLECT_BY = {
+    hld1001: "2099-11-02T08:30:00Z",
+    hld1002: "2099-11-04T08:30:00Z",
+    hld1003: "2099-11-06T08:30:00Z",
+} as const;
+
+/** Moves a hold's collect_by one hour into the past, so the expiry treats it as overdue. */
+async function makeOverdue(holdCode: string): Promise<void> {
+    await pool.query("UPDATE holds SET collect_by = NOW() - INTERVAL '1 hour' WHERE hold_code = $1", [holdCode]);
+}
 
 async function insertId(client: PoolClient, sql: string, values: unknown[]): Promise<number> {
     const result = await client.query<{ id: number }>(sql, values);
@@ -266,11 +282,11 @@ async function seedLoansData() {
             hld0901: await insertHold(client, "HLD-0901", userIds.maya, bookIds.briefHistory, copyIds.briefBorrowed,
                 "Fulfilled", "2026-10-25T09:00:00Z", "2026-10-26T08:30:00Z"),
             hld1001: await insertHold(client, "HLD-1001", userIds.maya, bookIds.midnight, copyIds.midnightReserved,
-                "Ready", "2026-11-01T09:00:00Z", "2026-11-02T08:30:00Z"),
+                "Ready", "2026-11-01T09:00:00Z", READY_COLLECT_BY.hld1001),
             hld1002: await insertHold(client, "HLD-1002", userIds.fresh, bookIds.wonder, copyIds.wonderReserved,
-                "Ready", "2026-11-03T09:00:00Z", "2026-11-04T08:30:00Z"),
+                "Ready", "2026-11-03T09:00:00Z", READY_COLLECT_BY.hld1002),
             hld1003: await insertHold(client, "HLD-1003", userIds.maya, bookIds.dictionary, copyIds.dictionaryReserved,
-                "Ready", "2026-11-05T09:00:00Z", "2026-11-06T08:30:00Z"),
+                "Ready", "2026-11-05T09:00:00Z", READY_COLLECT_BY.hld1003),
         };
 
         await client.query(
@@ -876,6 +892,65 @@ describe("Loans repositories", () => {
                 );
                 expect(activeOnCopy.rows[0]?.count).toBe(1);
             });
+
+            // ---------------------------------------------------------------
+            // Automatic hold expiry (FR-BORROW-02): issueLoans expires every Ready hold past
+            // collect_by right after BEGIN. expireOverdueHolds() on its own is tested in
+            // src/shared/database/hold-expiry.test.ts.
+            // ---------------------------------------------------------------
+            it("expires the student's own overdue hold instead of fulfilling it", async () => {
+                await makeOverdue("HLD-1002"); // Fresh's hold on WB-00218
+
+                const result = expectIssued(
+                    await loansRepository.issueLoans({
+                        studentId: String(fixture.userIds.fresh),
+                        items: [{ copyCode: COPY.wonderReserved, dueDate: await dbDate(14) }],
+                    }),
+                );
+
+                // the copy was released by the expiry, then issued as an Available copy
+                expect(result.fulfilledHolds).toEqual([]);
+                expect(result.borrowEntries.map((entry) => entry.copyCode)).toEqual([COPY.wonderReserved]);
+                expect(await holdStatusOf("HLD-1002")).toBe("Expired");
+                expect((await copyRowOf(COPY.wonderReserved))?.state).toBe("Borrowed");
+            });
+
+            it("issues a copy whose hold for another student has just expired", async () => {
+                await makeOverdue("HLD-1001"); // Maya's hold on WB-00423
+
+                const result = expectIssued(
+                    await loansRepository.issueLoans({
+                        studentId: String(fixture.userIds.fresh),
+                        items: [{ copyCode: COPY.midnightReserved, dueDate: await dbDate(14) }],
+                    }),
+                );
+
+                // compare "returns null for a copy reserved for another student" above: the hold
+                // is no longer Ready, so the copy is free
+                expect(result.borrowEntries.map((entry) => entry.copyCode)).toEqual([COPY.midnightReserved]);
+                expect(result.fulfilledHolds).toEqual([]);
+                expect(await holdStatusOf("HLD-1001")).toBe("Expired");
+                // holds that collect by 2099 are untouched
+                expect(await holdStatusOf("HLD-1002")).toBe("Ready");
+                expect(await holdStatusOf("HLD-1003")).toBe("Ready");
+            });
+
+            it("rolls the expiry back together with a rejected batch", async () => {
+                await makeOverdue("HLD-1001");
+
+                const result = await loansRepository.issueLoans({
+                    studentId: String(fixture.userIds.fresh),
+                    items: [
+                        { copyCode: COPY.midnightReserved, dueDate: await dbDate(14) }, // freed by the expiry
+                        { copyCode: COPY.briefBorrowed, dueDate: await dbDate(14) }, // Borrowed: rejects the batch
+                    ],
+                });
+
+                expect(result).toBeNull();
+                // one transaction: the expiry is undone too (the server's timer will expire it later)
+                expect(await holdStatusOf("HLD-1001")).toBe("Ready");
+                expect((await copyRowOf(COPY.midnightReserved))?.state).toBe("Reserved");
+            });
         });
 
         describe("returnLoan", () => {
@@ -1082,7 +1157,7 @@ describe("Loans repositories", () => {
                         collectBy: expect.any(String),
                     },
                 });
-                expect(await sameInstant(copy?.activeHold?.collectBy ?? "", "2026-11-02T08:30:00Z")).toBe(true);
+                expect(await sameInstant(copy?.activeHold?.collectBy ?? "", READY_COLLECT_BY.hld1001)).toBe(true);
                 // console.log("getCopiesForCheckoutByCopyCodes(reserved):", copy);
             });
 
